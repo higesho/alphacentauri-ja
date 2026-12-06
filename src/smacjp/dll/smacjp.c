@@ -439,34 +439,32 @@ static const char *base_name(const char *p)
     return b;
 }
 
-/* 振り替え先を返す（なければ 0） */
+/* 振り替え先を返す（なければ 0）。ゲームのフォルダとその下のフォルダ（scenarios など）の中のファイル */
 static int redirect_path(const char *name, char *out)
 {
-    const char *b = base_name(name);
-    char dir[MAX_PATH];
-    int dl = (int)(b - name);
+    const char *b = base_name(name), *rel;
+    char full[MAX_PATH * 2];
+    int gl = lstrlenA(g_gamedir);
     DWORD at;
     if (!b[0]) return 0;
-    /* ゲームのフォルダか、フォルダなしのときだけ */
-    if (dl > 0) {
-        char full[MAX_PATH];
-        if (dl >= MAX_PATH) return 0;
-        memcpy(dir, name, dl);
-        dir[dl] = 0;
-        if (!GetFullPathNameA(dir, MAX_PATH, full, 0)) return 0;
-        {
-            int l = lstrlenA(full);
-            if (l && full[l - 1] != '\\') { full[l] = '\\'; full[l + 1] = 0; }
-        }
-        if (lstrcmpiA(full, g_gamedir)) return 0;
+    if (b == name) {
+        rel = b; /* フォルダなし */
+    } else {
+        char head[MAX_PATH * 2];
+        DWORD n = GetFullPathNameA(name, sizeof full, full, 0);
+        if (!n || n >= sizeof full || lstrlenA(full) <= gl) return 0;
+        lstrcpynA(head, full, gl + 1);
+        if (lstrcmpiA(head, g_gamedir)) return 0;
+        rel = full + gl;
     }
+    if (lstrlenA(rel) > MAX_PATH) return 0;
     if (g_dev) {
-        wsprintfA(out, "%stxt\\%s", g_devdir, b);
+        wsprintfA(out, "%stxt\\%s", g_devdir, rel);
         at = GetFileAttributesA(out);
         if (at != INVALID_FILE_ATTRIBUTES && !(at & FILE_ATTRIBUTE_DIRECTORY)) return 1;
     }
     if (g_cachedir[0]) {
-        wsprintfA(out, "%s%s", g_cachedir, b);
+        wsprintfA(out, "%s%s", g_cachedir, rel);
         at = GetFileAttributesA(out);
         if (at != INVALID_FILE_ATTRIBUTES && !(at & FILE_ATTRIBUTE_DIRECTORY)) return 1;
     }
@@ -565,7 +563,8 @@ static HANDLE WINAPI my_CreateFileA(LPCSTR name, DWORD acc, DWORD share, LPSECUR
     if (name && !(acc & GENERIC_WRITE) && disp == OPEN_EXISTING) {
         const char *b = base_name(name);
         int l = lstrlenA(b);
-        if (l > 4 && !lstrcmpiA(b + l - 4, ".txt") && redirect_path(name, alt)) {
+        /* 訳した txt と、名前を日本語にしたシナリオ（.sc） */
+        if (((l > 4 && !lstrcmpiA(b + l - 4, ".txt")) || (l > 3 && !lstrcmpiA(b + l - 3, ".sc"))) && redirect_path(name, alt)) {
             LOG("open %s -> %s", name, alt);
             return r_CreateFileA(alt, acc, share, sa, disp, fl, tmpl);
         }

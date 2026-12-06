@@ -130,6 +130,27 @@ static int apply_file(const unsigned char *orig, DWORD osz, const unsigned char 
     return 1;
 }
 
+/* フォルダを中身ごと消す */
+static void del_tree(const char *dir)
+{
+    char pat[MAX_PATH * 2];
+    WIN32_FIND_DATAA fd;
+    HANDLE h;
+    wsprintfA(pat, "%s\\*", dir);
+    h = FindFirstFileA(pat, &fd);
+    if (h != INVALID_HANDLE_VALUE) {
+        do {
+            char fp[MAX_PATH * 2];
+            if (!lstrcmpA(fd.cFileName, ".") || !lstrcmpA(fd.cFileName, "..")) continue;
+            wsprintfA(fp, "%s\\%s", dir, fd.cFileName);
+            if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) del_tree(fp);
+            else DeleteFileA(fp);
+        } while (FindNextFileA(h, &fd));
+        FindClose(h);
+    }
+    RemoveDirectoryA(dir);
+}
+
 /* 置き場の古い版（今の CRC 以外のフォルダ）を消す */
 static void remove_old_caches(const char *root, const char *keep)
 {
@@ -140,26 +161,74 @@ static void remove_old_caches(const char *root, const char *keep)
     h = FindFirstFileA(pat, &fd);
     if (h == INVALID_HANDLE_VALUE) return;
     do {
-        char sub[MAX_PATH * 2], fpat[MAX_PATH * 2];
-        WIN32_FIND_DATAA f2;
-        HANDLE h2;
+        char sub[MAX_PATH * 2];
         if (!(fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) || fd.cFileName[0] == '.') continue;
         if (!lstrcmpiA(fd.cFileName, keep) || lstrlenA(fd.cFileName) != 8) continue;
         wsprintfA(sub, "%s\\%s", root, fd.cFileName);
-        wsprintfA(fpat, "%s\\*", sub);
-        h2 = FindFirstFileA(fpat, &f2);
-        if (h2 != INVALID_HANDLE_VALUE) {
-            do {
-                char fp[MAX_PATH * 3];
-                if (f2.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) continue;
-                wsprintfA(fp, "%s\\%s", sub, f2.cFileName);
-                DeleteFileA(fp);
-            } while (FindNextFileA(h2, &f2));
-            FindClose(h2);
-        }
-        RemoveDirectoryA(sub);
+        del_tree(sub);
     } while (FindNextFileA(h, &fd));
     FindClose(h);
+}
+
+/* 名前が .txt で終わるか（それ以外はバイトの差分） */
+static int is_txt_name(const char *n)
+{
+    int l = lstrlenA(n);
+    return l > 4 && !lstrcmpiA(n + l - 4, ".txt");
+}
+
+/* バイトの差分を当てる（塊: 開始バイト・消すバイト数・足す塊の数＋各塊 u16 長さ＋中身）。成功で 1 */
+static int apply_bin(const unsigned char *orig, DWORD osz, const unsigned char **pp, const unsigned char *end,
+                     unsigned nchunks, unsigned char **out, DWORD *outsz)
+{
+    const unsigned char *p = *pp, *q = p;
+    size_t total = osz + 16, pos = 0;
+    unsigned c, k;
+    DWORD li = 0;
+    unsigned char *o;
+    for (c = 0; c < nchunks; c++) {
+        unsigned add;
+        if (q + 12 > end) return 0;
+        add = *(unsigned *)(q + 8);
+        q += 12;
+        for (k = 0; k < add; k++) {
+            if (q + 2 > end) return 0;
+            total += *(unsigned short *)q;
+            q += 2 + *(unsigned short *)q;
+        }
+    }
+    if (q > end) return 0;
+    o = (unsigned char *)malloc(total);
+    if (!o) return 0;
+    for (c = 0; c < nchunks; c++) {
+        unsigned s = *(unsigned *)(p + 0), del = *(unsigned *)(p + 4), add = *(unsigned *)(p + 8);
+        p += 12;
+        if (s < li || s + del > osz) { free(o); return 0; }
+        memcpy(o + pos, orig + li, s - li); pos += s - li;
+        for (k = 0; k < add; k++) {
+            unsigned l = *(unsigned short *)p;
+            memcpy(o + pos, p + 2, l); pos += l;
+            p += 2 + l;
+        }
+        li = s + del;
+    }
+    memcpy(o + pos, orig + li, osz - li); pos += osz - li;
+    *pp = p;
+    *out = o;
+    *outsz = (DWORD)pos;
+    return 1;
+}
+
+/* 置き場の中の途中のフォルダを作る（name は置き場からの相対パス） */
+static void make_dirs_for(const char *dir, const char *name)
+{
+    char p[MAX_PATH * 2];
+    int i, l = lstrlenA(dir);
+    lstrcpyA(p, dir);
+    for (i = 0; name[i] && l + i < (int)sizeof p - 1; i++) {
+        if (name[i] == '\\') { p[l + i] = 0; CreateDirectoryA(p, 0); }
+        p[l + i] = name[i];
+    }
 }
 
 static void smacjp_build_cache(HMODULE self, char *out, void (*log)(const char *, ...))
@@ -238,7 +307,8 @@ static void smacjp_build_cache(HMODULE self, char *out, void (*log)(const char *
             skip++;
             continue;
         }
-        if (!apply_file(orig, sz, &p, end, nch, &res, &rsz)) {
+        make_dirs_for(dir, name);
+        if (!(is_txt_name(name) ? apply_file(orig, sz, &p, end, nch, &res, &rsz) : apply_bin(orig, sz, &p, end, nch, &res, &rsz))) {
             free(orig);
             log("差分を当てられない: %s", name);
             break;
