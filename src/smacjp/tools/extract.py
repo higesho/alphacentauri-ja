@@ -21,6 +21,17 @@ FACTIONS = ['GAIANS.TXT', 'HIVE.TXT', 'UNIV.TXT', 'MORGAN.TXT', 'SPARTANS.TXT', 
             'sid.txt', 'brian.txt']
 LIST_FILES = {'labels.txt', 'menu.txt', 'basename.txt', 'flavor.txt'}
 
+def scenario_files():
+    """scenarios フォルダの txt（ゲームのフォルダからの相対パス）。説明書きの Readme.txt は読まれないので除く"""
+    res = []
+    base = os.path.join(GAME, 'scenarios')
+    for root, dirs, files in os.walk(base):
+        dirs.sort()
+        for f in sorted(files):
+            if f.lower().endswith('.txt') and f.lower() != 'readme.txt':
+                res.append(os.path.relpath(os.path.join(root, f), GAME))
+    return res
+
 def read_lines(fn):
     b = open(os.path.join(GAME, fn), 'rb').read()
     t = b.decode('cp1252', errors='replace')
@@ -306,6 +317,12 @@ def main():
         do_alpha(fn, layout)
     for fn in FACTIONS:
         do_faction(fn, layout)
+    # シナリオ（あとから足したので最後。番号がずれないように）
+    for fn in scenario_files():
+        if os.path.basename(fn).lower() == 'alpha.txt':
+            do_alpha(fn, layout)
+        else:
+            do_general(fn, layout)
     os.makedirs(OUT, exist_ok=True)
     us = list(units.values())
     json.dump(us, open(os.path.join(OUT, 'units.json'), 'w', encoding='utf-8'), ensure_ascii=False, indent=0)

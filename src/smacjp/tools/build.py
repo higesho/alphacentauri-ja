@@ -139,7 +139,7 @@ def build(write_dev=True):
                     res[op['i']] = [','.join(parts)]
                 continue
         # 項目として取り出していない行の手直し（社会工学の「未来社会: None」）
-        if fn.lower() in ('alpha.txt', 'alphax.txt'):
+        if os.path.basename(fn).lower() in ('alpha.txt', 'alphax.txt'):
             sec = ''
             for i, l in enumerate(lines):
                 if l.startswith('#'): sec = l.split()[0]
@@ -158,21 +158,58 @@ def build(write_dev=True):
                     new.append(b)
         data = nl.encode('ascii').join(new)
         out_files[fn] = (raw, lines, res, nl, data)
+    # シナリオの SC（名前を日本語に）
+    import sc_tr
+    bins, miss = sc_tr.build_all(units, byid, log=lambda s: None)
+    if miss:
+        raise SystemExit('SC の訳がない名前: %s' % ', '.join(miss[:20]))
     if write_dev:
         os.makedirs(DEV_OUT, exist_ok=True)
         for fn, (raw, lines, res, nl, data) in out_files.items():
+            os.makedirs(os.path.dirname(os.path.join(DEV_OUT, fn)), exist_ok=True)
             open(os.path.join(DEV_OUT, fn), 'wb').write(data)
-    print('files', len(out_files), 'missing', missing, 'translated', len(byid), '/', len(units))
-    return out_files
+        for fn, (raw, new) in bins.items():
+            os.makedirs(os.path.dirname(os.path.join(DEV_OUT, fn)), exist_ok=True)
+            open(os.path.join(DEV_OUT, fn), 'wb').write(new)
+    print('files', len(out_files), 'sc', len(bins), 'missing', missing, 'translated', len(byid), '/', len(units))
+    return out_files, bins
 
 # ---- 配布用の差分 ----
 # 形式（すべて little endian）:
 #   'SMJP' u32 版 u32 ファイル数
 #   各ファイル: 名前(u8 長さ + 文字) u32 元の大きさ u32 元の CRC32 u32 塊の数
 #     各塊: u32 開始行 u32 消す行数 u32 足す行数 + 各行(u16 長さ + EUC-JP)
-def make_patch(out_files):
+#   .txt 以外（シナリオの SC）は塊がバイト単位: u32 開始バイト u32 消すバイト数 u32 1 + (u16 長さ + 中身)
+def bin_chunks(raw, new):
+    assert len(raw) == len(new)
+    chunks = []
+    i = 0
+    n = len(raw)
+    while i < n:
+        if raw[i] == new[i]: i += 1; continue
+        j = i
+        same = 0
+        k = i
+        while k < n and same < 8:
+            if raw[k] == new[k]: same += 1
+            else: same = 0; j = k + 1
+            k += 1
+        chunks.append((i, j - i, [new[i:j]]))
+        i = j
+    return chunks
+
+def make_patch(out_files, bins={}):
     body = bytearray()
-    body += b'SMJP' + struct.pack('<II', 1, len(out_files))
+    body += b'SMJP' + struct.pack('<II', 1, len(out_files) + len(bins))
+    for fn, (raw, new) in sorted(bins.items()):
+        chunks = bin_chunks(raw, new)
+        nb = fn.encode('ascii')
+        body += struct.pack('<B', len(nb)) + nb + struct.pack('<III', len(raw), zlib.crc32(raw) & 0xffffffff, len(chunks))
+        for s, n, add in chunks:
+            body += struct.pack('<III', s, n, len(add))
+            for b in add:
+                assert len(b) < 65536
+                body += struct.pack('<H', len(b)) + b
     for fn, (raw, lines, res, nl, data) in sorted(out_files.items()):
         chunks = []
         i = 0
@@ -206,9 +243,10 @@ def lznt1(data):
     return out.raw[:fin.value]
 
 if __name__ == '__main__':
-    of = build(write_dev=True)
+    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+    of, bins = build(write_dev=True)
     if '--patch' in sys.argv:
-        p = make_patch(of)
+        p = make_patch(of, bins)
         c = lznt1(p)
         dst = os.path.join(WORK, 'dll', 'patch.bin')
         open(dst, 'wb').write(struct.pack('<4sII', b'SMJZ', len(p), zlib.crc32(p) & 0xffffffff) + c)
