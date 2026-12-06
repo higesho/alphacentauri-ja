@@ -69,6 +69,8 @@ def split_prefix(line):
     m = re.match(r'^([ \t]*\^*[ \t]*)(.*?)([ \t]*)$', line)
     return m.group(1), m.group(2), m.group(3)
 
+LIT_FN = None  # 訳さない行を決める関数（movlist.txt 用）
+
 def do_general(fn, layout):
     lines, nl = read_lines(fn)
     out = []  # 行ごとの組み立て指示
@@ -97,6 +99,9 @@ def do_general(fn, layout):
             close_para(); in_block = False
             section = s.split()[0]
             itemlist = False; popup = False; block = -1
+            out.append({'t': 'lit', 'i': i}); continue
+        if LIT_FN and LIT_FN(section, s):
+            close_para(); in_block = False
             out.append({'t': 'lit', 'i': i}); continue
         m = DIRECTIVE_RE.match(s)
         if m and s.startswith('#'):
@@ -309,6 +314,40 @@ def do_general_lines(fn, lines, offset, layout):
 # 段落のときの 'BASES' のような一覧の節は一般の処理で item になるよう、勢力ファイルを LIST 扱いにする節
 FACTION_LIST_SECTIONS = {'#BASES', '#WATERBASES'}
 
+def do_movlist(fn, layout):
+    """字幕の文（^ の行と続きの行）だけ訳す。#PROJECTS の一覧・フォントや位置の数字の行はそのまま"""
+    global LIT_FN
+    def lit(section, s):
+        return section == '#PROJECTS' or (not s.startswith('^') and
+            (re.match(r'^[A-Za-z ]+,\s*\d', s) is not None or re.match(r'^[\d ,\-]+$', s) is not None))
+    LIT_FN = lit
+    try:
+        do_general(fn, layout)
+    finally:
+        LIT_FN = None
+
+# 制作スタッフで訳さない大文字の行（会社名など）
+CREDITS_KEEP = {'ORIGIN SYSTEMS, INC.', 'ELECTRONIC ARTS, INC.', 'ABSOLUTE QUALITY, INC.', '"THE DANCING BABY"'}
+# 制作スタッフで訳す小文字まじりの行（文）
+CREDITS_SENT = {'Members of FIRAXIS Games', 'is used with the permission', 'of Kinetix, a division of',
+                'Dedicated to the men and women of NASA,', "and all the world's space programs.",
+                'Eternity lies ahead of us, and behind.', 'Have you drunk your fill?',
+                'Lady Deirdre Skye,', '"Conversations with Planet",', 'Epilogue'}
+
+def do_credits(fn, layout):
+    """役職などの見出しと文だけ 1 行ずつ訳す。人の名前・会社名はそのまま"""
+    lines, nl = read_lines(fn)
+    out = []
+    for i, line in enumerate(lines):
+        t = line.strip()
+        ok = t and not t.startswith(';') and not t.startswith('#') and has_letters(t) and t not in CREDITS_KEEP and             (not re.search(r'[a-z]', t) or t in CREDITS_SENT)
+        if ok:
+            pre = line[:line.index(t)]
+            out.append({'t': 'item', 'i': i, 'pre': pre, 'id': unit('item', t, '%s credits' % fn, 0, 'credits'), 'post': line[line.index(t) + len(t):]})
+        else:
+            out.append({'t': 'lit', 'i': i})
+    layout[fn] = {'nl': nl, 'n': len(lines), 'ops': out}
+
 def main():
     layout = {}
     for fn in GENERAL:
@@ -323,6 +362,9 @@ def main():
             do_alpha(fn, layout)
         else:
             do_general(fn, layout)
+    # ムービーの字幕（秘密プロジェクトの完成）と制作スタッフ（さらにあとから足した）
+    do_movlist('movlist.txt', layout)
+    do_credits('credits.txt', layout)
     os.makedirs(OUT, exist_ok=True)
     us = list(units.values())
     json.dump(us, open(os.path.join(OUT, 'units.json'), 'w', encoding='utf-8'), ensure_ascii=False, indent=0)

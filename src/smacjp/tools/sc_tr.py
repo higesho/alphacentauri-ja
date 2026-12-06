@@ -203,6 +203,38 @@ def scenario_scs():
                 res.append(os.path.relpath(os.path.join(root, f), ROOT))
     return res
 
+# ---- マップのファイル（maps/*.MP）の地名 ----
+def map_landmark_slots(d):
+    """見出し TERRANMAP の後ろの最初の名前から、40 バイト間隔で並ぶ地名の欄"""
+    def ok(o):
+        n = cs(d[o:o + 32])
+        return n and len(n) >= 3 and all(32 <= c < 127 for c in n)
+    m = re.search(rb"(?<=\0)[A-Z][A-Za-z' -]{2,30}\0", d[16:0x4000])
+    if not m: return []
+    o = 16 + m.start()
+    while o - 40 >= 16 and ok(o - 40): o -= 40
+    res = []
+    while ok(o):
+        res.append(o); o += 40
+    return res
+
+def map_files():
+    p = os.path.join(ROOT, 'maps')
+    return sorted(os.path.join('maps', f) for f in os.listdir(p) if f.lower().endswith('.mp')) if os.path.isdir(p) else []
+
+def translate_map(d, names):
+    d = bytearray(d)
+    miss = []
+    for o in map_landmark_slots(bytes(d)):
+        en = cs(bytes(d[o:o + 32])).decode('latin-1')
+        if en not in names: miss.append('maplandmark:' + en); continue
+        b = names[en].encode('euc_jp')
+        if len(b) > 31: miss.append('long(31):' + en); continue
+        old = cs(bytes(d[o:o + 32]))
+        k = max(len(old), len(b)) + 1
+        d[o:o + k] = b + b'\0' * (k - len(b))
+    return bytes(d), miss
+
 def build_all(units, byid, log=print):
     names = name_dict(units, byid)
     parts = part_dict()
@@ -219,6 +251,12 @@ def build_all(units, byid, log=print):
     for rel in scenario_scs():
         raw = open(os.path.join(ROOT, rel), 'rb').read()
         new, miss = translate_sc(raw, jf, names, parts, log, basenames)
+        assert len(new) == len(raw)
+        out[rel] = (raw, new)
+        allmiss.update(miss)
+    for rel in map_files():
+        raw = open(os.path.join(ROOT, rel), 'rb').read()
+        new, miss = translate_map(raw, names)
         assert len(new) == len(raw)
         out[rel] = (raw, new)
         allmiss.update(miss)
