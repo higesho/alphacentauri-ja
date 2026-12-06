@@ -205,6 +205,9 @@ static int run_width(HDC dc, HFONT f, const WCHAR *w, int n, int *h)
     return sz.cx;
 }
 
+static void init_u2e(void);
+static unsigned short *g_u2e;
+
 /*
  * 打ち出し演出（1 字ずつ出す欄）は、先頭からの部分文字列と新しく出た 1 バイトを交互に描く。
  * 日本語の字の片割れ 1 バイトだけのときは描かず（幅 0）、末尾が前半だけで切れていれば削る
@@ -258,6 +261,11 @@ static BOOL WINAPI my_TextOutA(HDC dc, int x, int y, LPCSTR s, int n)
     if (g_dev && s && n > 1) { /* 試験: 片割れのある文字列を記録 */
         int i2 = 0, bad = 0;
         while (i2 < n) { if ((u8)s[i2] >= 0xA1) { if (i2 + 1 < n && (u8)s[i2 + 1] >= 0xA1) i2 += 2; else { if (i2 + 1 < n) bad = 1; i2++; } } else i2++; }
+        if (!bad && !has_jp((const u8 *)s, n)) { /* 試験: 英字 3 文字以上が続く描画を 1 度だけ記録（未訳さがし） */
+            static u32 seen[8192]; int k, run = 0, hit = 0; u32 h = 2166136261u;
+            for (k = 0; k < n; k++) { u8 c = (u8)s[k]; h = (h ^ c) * 16777619u; if ((c | 32) >= 'a' && (c | 32) <= 'z') { if (++run >= 3) hit = 1; } else run = 0; }
+            if (hit && h) { u32 *q = &seen[h & 8191]; int t; for (t = 0; t < 8 && *q && *q != h; t++) q = &seen[(h + t + 1) & 8191]; if (*q != h) { *q = h; LOG("英 [%.*s] @%x", n < 200 ? n : 200, s, (u32)_ReturnAddress()); } }
+        }
         if (bad) { char hx[200]; int k2, m2 = n < 60 ? n : 60; hx[0] = 0; for (k2 = 0; k2 < m2; k2++) wsprintfA(hx + lstrlenA(hx), "%02x", (u8)s[k2]); { u32 *sp=(u32*)_AddressOfReturnAddress(); char b[200]; int k, m=0; b[0]=0; for(k=0;k<120&&m<10;k++) if(sp[k]>0x401000&&sp[k]<0x670000){ wsprintfA(b+lstrlenA(b)," %x",sp[k]); m++; } LOG("片割れ %s st=%s", hx, b); } }
     }
 #endif
@@ -476,7 +484,7 @@ static int redirect_path(const char *name, char *out)
  * パスの部品ごとに「EUC-JP として正しい部品」だけ Unicode に直して W 版の関数を使う。
  * それ以外の部品（ふつうのフォルダ名など）は今までどおりシステムの文字コードで読む。
  */
-static unsigned short *g_u2e; /* UTF-16 → EUC（上位・下位バイト）。0 は無し */
+/* g_u2e: UTF-16 → EUC（上位・下位バイト）。0 は無し（宣言は上の方） */
 static void init_u2e(void)
 {
     int i;
@@ -563,8 +571,8 @@ static HANDLE WINAPI my_CreateFileA(LPCSTR name, DWORD acc, DWORD share, LPSECUR
     if (name && !(acc & GENERIC_WRITE) && disp == OPEN_EXISTING) {
         const char *b = base_name(name);
         int l = lstrlenA(b);
-        /* 訳した txt と、名前を日本語にしたシナリオ（.sc） */
-        if (((l > 4 && !lstrcmpiA(b + l - 4, ".txt")) || (l > 3 && !lstrcmpiA(b + l - 3, ".sc"))) && redirect_path(name, alt)) {
+        /* 訳した txt と、名前を日本語にしたシナリオ（.sc）・マップ（.mp） */
+        if (((l > 4 && !lstrcmpiA(b + l - 4, ".txt")) || (l > 3 && (!lstrcmpiA(b + l - 3, ".sc") || !lstrcmpiA(b + l - 3, ".mp")))) && redirect_path(name, alt)) {
             LOG("open %s -> %s", name, alt);
             return r_CreateFileA(alt, acc, share, sa, disp, fl, tmpl);
         }
@@ -796,6 +804,60 @@ static void put_cut(const ExeInfo *ei)
     FlushInstructionCache(GetCurrentProcess(), pool, 4096);
 }
 
+/*
+ * マルチプレイヤーの接続方法の名前などは DirectPlay（dplayx.dll）が Unicode からシステムの文字コード
+ * （Shift_JIS）に直してゲームに渡す。ゲームの中の文字は EUC なので、dplayx の中の変換だけ EUC にする。
+ * 日本語を含み、全部 EUC にでき、経路（\ や :）でない文字列だけ。半角カナは全角にする
+ */
+typedef int(WINAPI *WideCharToMultiByte_t)(UINT, DWORD, LPCWCH, int, LPSTR, int, LPCCH, LPBOOL);
+static WideCharToMultiByte_t r_WideCharToMultiByte;
+static int WINAPI my_WideCharToMultiByte(UINT cp, DWORD fl, LPCWCH w, int nw, LPSTR a, int na, LPCCH def, LPBOOL used)
+{
+    WCHAR f[512];
+    char e[1024];
+    int i, k, nf = 0, o = 0, hi = 0;
+    if ((cp == CP_ACP || cp == CP_THREAD_ACP || cp == 932) && w) {
+        k = nw < 0 ? lstrlenW(w) + 1 : nw;
+        if (k > 0 && k < 500) {
+            for (i = 0; i < k; i++) {
+                if (w[i] == 0x5C || w[i] == ':') { hi = 0; break; }
+                if (w[i] >= 0x80) hi = 1;
+            }
+            init_u2e();
+            if (hi && g_u2e) {
+                for (i = 0; i < k && nf < 511; ) {
+                    int j = i, m;
+                    while (j < k && w[j] >= 0xFF61 && w[j] <= 0xFF9F) j++;
+                    if (j == i) { f[nf++] = w[i++]; continue; }
+                    m = LCMapStringW(LOCALE_SYSTEM_DEFAULT, LCMAP_FULLWIDTH, w + i, j - i, f + nf, 511 - nf);
+                    if (m <= 0) { hi = 0; break; }
+                    nf += m; i = j;
+                }
+                for (i = 0; hi && i < nf; i++) {
+                    WCHAR c = f[i];
+                    if (c < 0x80) e[o++] = (char)c;
+                    else if (g_u2e[c]) { e[o++] = (char)(g_u2e[c] >> 8); e[o++] = (char)(g_u2e[c] & 0xFF); }
+                    else hi = 0;
+                }
+                if (hi) {
+                    if (used) *used = FALSE;
+                    if (na == 0) return o;
+                    if (o > na) { SetLastError(ERROR_INSUFFICIENT_BUFFER); return 0; }
+                    memcpy(a, e, o);
+                    return o;
+                }
+            }
+        }
+    }
+    return r_WideCharToMultiByte(cp, fl, w, nw, a, na, def, used);
+}
+static void install_dplay(void)
+{
+    HMODULE d = GetModuleHandleA("dplayx.dll");
+    if (d) r_WideCharToMultiByte = (WideCharToMultiByte_t)patch_iat(d, "KERNEL32.dll", "WideCharToMultiByte", my_WideCharToMultiByte);
+    if (!r_WideCharToMultiByte) r_WideCharToMultiByte = WideCharToMultiByte;
+}
+
 static void install(void)
 {
     HMODULE exe = GetModuleHandleA(0);
@@ -840,6 +902,7 @@ static void install(void)
         }
         if (!(off & 4)) r_CreateFileA = (CreateFileA_t)patch_iat(exe, "KERNEL32.dll", "CreateFileA", my_CreateFileA);
         if (!(off & 4)) install_fname(exe);
+        if (!(off & 4)) install_dplay();
         if (!r_CharUpperA) r_CharUpperA = CharUpperA;
         if (!r_CharLowerA) r_CharLowerA = CharLowerA;
         if (!r_CreateFileA) r_CreateFileA = CreateFileA;
@@ -861,6 +924,7 @@ static void install(void)
     r_CharLowerA = (CharUpperA_t)patch_iat(exe, "USER32.dll", "CharLowerA", my_CharLowerA);
     r_CreateFileA = (CreateFileA_t)patch_iat(exe, "KERNEL32.dll", "CreateFileA", my_CreateFileA);
     install_fname(exe);
+    install_dplay();
     if (!r_CreateFontIndirectA) r_CreateFontIndirectA = CreateFontIndirectA;
     if (!r_TextOutA) r_TextOutA = TextOutA;
     if (!r_GetTextExtentPoint32A) r_GetTextExtentPoint32A = GetTextExtentPoint32A;
