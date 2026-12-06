@@ -7,6 +7,7 @@ GOG 版 Sid Meier's Alpha Centauri Planetary Pack 用の `winmm.dll`（ゲーム
 - `tools/mk_batches.py` … 英文を組に分け、用語集の語を添える
 - `tools/check_ja.py` … 訳を検査する（変数・記号・長さ・文字コード）
 - `tools/build.py` … 訳から日本語の txt（EUC-JP）と `dll/patch.bin` を作る
+- `tools/sc_tr.py` … シナリオ（.SC）の中の勢力・基地・ユニット・地名を日本語にする（`build.py` から呼ぶ）
 - `tools/make_dist.py` … 配布用の zip を作る
 - `tools/mk_testgame.py` / `tools/win.py` … 試験用のゲーム一式を作り、窓のまま動かして撮影・操作する
 
