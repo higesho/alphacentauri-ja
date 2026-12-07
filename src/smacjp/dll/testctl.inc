@@ -106,6 +106,10 @@ static SHORT WINAPI t_GetKeyState(int vk)
     return r_GetKeyState(vk);
 }
 
+typedef HWND(WINAPI *GetFocus_t)(void);
+static GetFocus_t r_GetFocus;
+static HWND WINAPI t_GetFocus(void) { HWND h = r_GetFocus(); return (!h && g_main) ? g_main : h; }
+
 static void post_mouse(UINT msg, WPARAM wp)
 {
     PostMessageA(g_main, msg, wp, MAKELPARAM(g_fake.x, g_fake.y));
@@ -219,6 +223,7 @@ static void ctl_install(void)
     if (!r_GetKeyState) r_GetKeyState = GetKeyState;
     if (!r_MoveWindow) r_MoveWindow = MoveWindow;
     r_ShowWindow = (ShowWindow_t)patch_iat(exe, "USER32.dll", "ShowWindow", t_ShowWindow);
+    r_GetFocus = (GetFocus_t)patch_iat(exe, "USER32.dll", "GetFocus", t_GetFocus);
     if (!r_ShowWindow) r_ShowWindow = ShowWindow;
 }
 

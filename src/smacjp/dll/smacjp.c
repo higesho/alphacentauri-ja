@@ -121,15 +121,19 @@ static void metrics(HFONT f, int *asc, int *desc)
     *desc = tm.tmDescent;
 }
 
-static HFONT WINAPI my_CreateFontIndirectA(const LOGFONTA *lf)
+/*
+ * ゲームは画面を開くたびにフォントを作り直して消す。消されたフォントの組は外し、
+ * 表が満ちたら消えたフォントの組から使い直す（以前は 256 個を超えると先頭の 1 組だけを
+ * 使い回し、使用中のフォントが組を失って日本語が Shift-JIS として化けていた）
+ */
+static FontPair *make_pair(HFONT f, const LOGFONTA *lf)
 {
-    HFONT f = r_CreateFontIndirectA(lf);
     LOGFONTW w;
     int i, px;
     FontPair *p = 0;
-    if (!f) return f;
     memset(&w, 0, sizeof w);
     px = lf->lfHeight < 0 ? -lf->lfHeight : lf->lfHeight;
+    if (px == 0) px = 12;
     if (px < g_minpx) px = g_minpx;
     w.lfHeight = -px;
     w.lfWeight = lf->lfWeight;
@@ -143,6 +147,14 @@ static HFONT WINAPI my_CreateFontIndirectA(const LOGFONTA *lf)
     EnterCriticalSection(&g_cs);
     for (i = 0; i < g_nfp; i++)
         if (g_fp[i].orig == f) { p = &g_fp[i]; if (p->jp) DeleteObject(p->jp); break; }
+    if (!p && g_nfp >= MAXFP) { /* 満ちたら、もう無いフォントの組を片付ける */
+        int k = 0;
+        for (i = 0; i < g_nfp; i++) {
+            if (GetObjectType(g_fp[i].orig) == OBJ_FONT) g_fp[k++] = g_fp[i];
+            else if (g_fp[i].jp) DeleteObject(g_fp[i].jp);
+        }
+        g_nfp = k;
+    }
     if (!p) {
         if (g_nfp < MAXFP) p = &g_fp[g_nfp++];
         else { p = &g_fp[0]; if (p->jp) DeleteObject(p->jp); }
@@ -152,15 +164,44 @@ static HFONT WINAPI my_CreateFontIndirectA(const LOGFONTA *lf)
     metrics(f, &p->asc_o, &p->desc_o);
     metrics(p->jp, &p->asc_j, &p->desc_j);
     LeaveCriticalSection(&g_cs);
-    LOG("font %s h=%d w=%d -> jp %dpx (asc %d/%d)", lf->lfFaceName, lf->lfHeight, lf->lfWeight, px, p->asc_o, p->asc_j);
+    LOG("font %s h=%d w=%d -> jp %dpx (asc %d/%d) n=%d", lf->lfFaceName, lf->lfHeight, lf->lfWeight, px, p->asc_o, p->asc_j, g_nfp);
+    return p;
+}
+
+static HFONT WINAPI my_CreateFontIndirectA(const LOGFONTA *lf)
+{
+    HFONT f = r_CreateFontIndirectA(lf);
+    if (f) make_pair(f, lf);
     return f;
+}
+
+typedef BOOL(WINAPI *DeleteObject_t)(HGDIOBJ);
+static DeleteObject_t r_DeleteObject;
+static BOOL WINAPI my_DeleteObject(HGDIOBJ h)
+{
+    BOOL r = r_DeleteObject(h);
+    if (r && h && GetObjectType(h) == 0) {
+        int i;
+        EnterCriticalSection(&g_cs);
+        for (i = 0; i < g_nfp; i++)
+            if (g_fp[i].orig == (HFONT)h) {
+                if (g_fp[i].jp) DeleteObject(g_fp[i].jp);
+                g_fp[i] = g_fp[--g_nfp];
+                break;
+            }
+        LeaveCriticalSection(&g_cs);
+    }
+    return r;
 }
 
 static FontPair *find_pair(HFONT f)
 {
     int i;
+    LOGFONTA lf;
     for (i = 0; i < g_nfp; i++)
         if (g_fp[i].orig == f) return &g_fp[i];
+    /* 組の無いフォント（ゲームが作ったものでない等）は、その場で組を作る */
+    if (f && GetObjectType(f) == OBJ_FONT && GetObjectA(f, sizeof lf, &lf)) return make_pair(f, &lf);
     return 0;
 }
 
@@ -276,6 +317,9 @@ static BOOL WINAPI my_TextOutA(HDC dc, int x, int y, LPCSTR s, int n)
     if (!s || n <= 0 || !has_jp((const u8 *)s, n)) return r_TextOutA(dc, x, y, s, n);
     cur = (HFONT)GetCurrentObject(dc, OBJ_FONT);
     p = find_pair(cur);
+#ifdef SMACJP_TEST
+    if (!p) { char hx[200]; int k2, m2 = n < 60 ? n : 60; hx[0] = 0; for (k2 = 0; k2 < m2; k2++) wsprintfA(hx + lstrlenA(hx), "%02x", (u8)s[k2]); LOG("NOPAIR font=%p %s @%x", cur, hx, (u32)_ReturnAddress()); }
+#endif
     if (!p) return r_TextOutA(dc, x, y, s, n);
     nr = split_runs((const u8 *)s, n, w, &nw, runs, 256, 0);
     align = GetTextAlign(dc);
@@ -893,6 +937,7 @@ static void install(void)
         if (off & 1) { r_CreateFontIndirectA = CreateFontIndirectA; r_TextOutA = TextOutA; r_GetTextExtentPoint32A = GetTextExtentPoint32A; }
         else {
             r_CreateFontIndirectA = (CreateFontIndirectA_t)patch_iat(exe, "GDI32.dll", "CreateFontIndirectA", my_CreateFontIndirectA);
+            r_DeleteObject = (DeleteObject_t)patch_iat(exe, "GDI32.dll", "DeleteObject", my_DeleteObject);
             r_TextOutA = (TextOutA_t)patch_iat(exe, "GDI32.dll", "TextOutA", my_TextOutA);
             r_GetTextExtentPoint32A = (GetTextExtentPoint32A_t)patch_iat(exe, "GDI32.dll", "GetTextExtentPoint32A", my_GetTextExtentPoint32A);
         }
@@ -903,6 +948,7 @@ static void install(void)
         if (!(off & 4)) r_CreateFileA = (CreateFileA_t)patch_iat(exe, "KERNEL32.dll", "CreateFileA", my_CreateFileA);
         if (!(off & 4)) install_fname(exe);
         if (!(off & 4)) install_dplay();
+        if (!r_DeleteObject) r_DeleteObject = DeleteObject;
         if (!r_CharUpperA) r_CharUpperA = CharUpperA;
         if (!r_CharLowerA) r_CharLowerA = CharLowerA;
         if (!r_CreateFileA) r_CreateFileA = CreateFileA;
@@ -918,6 +964,7 @@ static void install(void)
     }
 #endif
     r_CreateFontIndirectA = (CreateFontIndirectA_t)patch_iat(exe, "GDI32.dll", "CreateFontIndirectA", my_CreateFontIndirectA);
+    r_DeleteObject = (DeleteObject_t)patch_iat(exe, "GDI32.dll", "DeleteObject", my_DeleteObject);
     r_TextOutA = (TextOutA_t)patch_iat(exe, "GDI32.dll", "TextOutA", my_TextOutA);
     r_GetTextExtentPoint32A = (GetTextExtentPoint32A_t)patch_iat(exe, "GDI32.dll", "GetTextExtentPoint32A", my_GetTextExtentPoint32A);
     r_CharUpperA = (CharUpperA_t)patch_iat(exe, "USER32.dll", "CharUpperA", my_CharUpperA);
@@ -926,6 +973,7 @@ static void install(void)
     install_fname(exe);
     install_dplay();
     if (!r_CreateFontIndirectA) r_CreateFontIndirectA = CreateFontIndirectA;
+    if (!r_DeleteObject) r_DeleteObject = DeleteObject;
     if (!r_TextOutA) r_TextOutA = TextOutA;
     if (!r_GetTextExtentPoint32A) r_GetTextExtentPoint32A = GetTextExtentPoint32A;
     if (!r_CharUpperA) r_CharUpperA = CharUpperA;
