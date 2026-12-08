@@ -99,6 +99,37 @@ def _load_menu_lines():
     return d
 MENU_LINES = _load_menu_lines()
 
+# 行のまとまりごとの置き換え（1 行目の原文 -> (行の数, 訳)）
+def _load_spans():
+    d = {}
+    p = os.path.join(TR, 'span_fix.tsv')
+    if not os.path.exists(p): return d
+    for l in open(p, encoding='utf-8'):
+        l = l.rstrip('\r\n')
+        if not l or l.startswith('#') or '\t' not in l: continue
+        a, n, t = l.split('\t')
+        d[a.strip()] = (int(n), t)
+    return d
+SPANS = _load_spans()
+
+def apply_spans(fn, lines, res):
+    """置き換えた行の集合を返す"""
+    claimed = set()
+    for i, l in enumerate(lines):
+        sp = SPANS.get(l.strip())
+        if not sp: continue
+        n, ja = sp
+        ja = norm(ja).strip()
+        pre = ''
+        if ja.startswith('^'): pre, ja = '^', ja[1:]
+        parts = split_ja(ja)
+        parts[0] = pre + parts[0]
+        res[i] = parts
+        for k in range(i + 1, i + n):
+            res[k] = []
+        claimed.update(range(i, i + n))
+    return claimed
+
 def menu_flags(fn, lines):
     flags = [False] * len(lines)
     if os.path.basename(fn).lower() not in MENU_FILES:
@@ -120,13 +151,21 @@ def build(write_dev=True):
     uid = {u['id']: u for u in units}
     out_files = {}
     missing = 0
+    used_spans = set()
     for fn, L in layout.items():
         lines, nl, raw = read_lines(fn)
         res = [None] * len(lines)  # 行ごとの置き換え（None は元のまま、list は複数行）
         menu = menu_flags(fn, lines)
+        claimed = apply_spans(fn, lines, res)
+        used_spans.update(lines[i].strip() for i in claimed if lines[i].strip() in SPANS)
         for op in L['ops']:
             t = op['t']
             if t == 'lit':
+                continue
+            own = op.get('lines') or [op['i']]
+            if claimed.intersection(own):
+                if not claimed.issuperset(own):
+                    raise SystemExit('span_fix.tsv のまとまりが段落の途中で切れている: %s 行 %d' % (fn, own[0] + 1))
                 continue
             if t == 'para':
                 ja = byid.get(op['id'])
@@ -192,6 +231,9 @@ def build(write_dev=True):
                 if l.startswith('#'): sec = l.split()[0]
                 if sec == '#SOCIO' and res[i] is None and re.match(r'^None,\s+None,', l):
                     res[i] = ['なし,' + l[len('None,'):]]
+                # 時間制限の「None」（制限なし）は表示される名前
+                if sec == '#TIMECONTROLS' and res[i] is None and re.match(r'^None,', l):
+                    res[i] = ['なし,' + l[len('None,'):]]
         # 変えない行は元のバイトのまま、変えた行は EUC-JP（配布用の差分の当て方と同じ）
         raw_lines = raw.split(nl.encode('ascii'))
         assert len(raw_lines) == len(lines), fn
@@ -205,6 +247,9 @@ def build(write_dev=True):
                     new.append(b)
         data = nl.encode('ascii').join(new)
         out_files[fn] = (raw, lines, res, nl, data)
+    unused = set(SPANS) - used_spans
+    if unused:
+        raise SystemExit('span_fix.tsv の 1 行目が原文に見つからない: %s' % ' / '.join(sorted(unused))[:300])
     # シナリオの SC（名前を日本語に）
     import sc_tr
     bins, miss = sc_tr.build_all(units, byid, log=lambda s: None)
