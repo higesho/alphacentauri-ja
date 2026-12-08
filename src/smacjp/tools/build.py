@@ -83,6 +83,37 @@ def norm(t):
     t = t.translate(FIX_CHARS)
     return t
 
+# 選択肢の節: 台本の txt で #xs も #caption もない節。ゲームは行の番号で引くので 1 行 1 件のまま
+MENU_FILES = {'script.txt', 'xscript.txt', 'alieniscript.txt', 'alienuscript.txt'}
+# 選択肢の節でも本当の段落（行の数が変わってもよい）
+MENU_PARA_OK = {'#ENDPACT2', '#CITIZEN2', '#SOCIAL1CAT2PACT3', '#SAT0', '#SAT1', '#WEGETSHARETECH'}
+
+def _load_menu_lines():
+    d = {}
+    p = os.path.join(TR, 'menu_lines.tsv')
+    for l in open(p, encoding='utf-8'):
+        l = l.rstrip('\r\n')
+        if not l or l.startswith('#') or '\t' not in l: continue
+        a = l.split('\t')
+        d[a[0]] = a[1:]
+    return d
+MENU_LINES = _load_menu_lines()
+
+def menu_flags(fn, lines):
+    flags = [False] * len(lines)
+    if os.path.basename(fn).lower() not in MENU_FILES:
+        return flags
+    sec = ''
+    popup = True
+    for i, l in enumerate(lines):
+        s = l.strip()
+        if re.match(r'^#[A-Z0-9_]', s):
+            sec = s.split()[0]; popup = False
+        elif re.match(r'^#(xs|caption)\b', s):
+            popup = True
+        flags[i] = bool(sec) and not popup and sec not in MENU_PARA_OK
+    return flags
+
 def build(write_dev=True):
     units, names, byid = load_translations()
     layout = json.load(open(os.path.join(TR, 'layout.json'), encoding='utf-8'))
@@ -92,6 +123,7 @@ def build(write_dev=True):
     for fn, L in layout.items():
         lines, nl, raw = read_lines(fn)
         res = [None] * len(lines)  # 行ごとの置き換え（None は元のまま、list は複数行）
+        menu = menu_flags(fn, lines)
         for op in L['ops']:
             t = op['t']
             if t == 'lit':
@@ -100,6 +132,21 @@ def build(write_dev=True):
                 ja = byid.get(op['id'])
                 if ja is None: missing += 1; continue
                 ja = norm(ja).strip()
+                if menu[op['lines'][0]]:
+                    # 選択肢の節は 1 行 1 件。行の数を変えない
+                    n = len(op['lines'])
+                    if op['id'] in MENU_LINES:
+                        parts = [norm(x).strip() for x in MENU_LINES[op['id']]]
+                        if len(parts) != n:
+                            raise SystemExit('menu_lines.tsv の行の数が原文と違う: %s %s' % (op['id'], fn))
+                    elif n == 1:
+                        parts = [ja]
+                    else:
+                        raise SystemExit('選択肢の節の段落に行分けがない（menu_lines.tsv に足す）: %s %s 行 %d' % (op['id'], fn, op['lines'][0] + 1))
+                    parts[0] = op['prefix'] + parts[0]
+                    for k, x in zip(op['lines'], parts):
+                        res[k] = [x]
+                    continue
                 parts = split_ja(ja)
                 parts[0] = op['prefix'] + parts[0]
                 res[op['lines'][0]] = parts
